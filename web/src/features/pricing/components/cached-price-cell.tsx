@@ -23,16 +23,22 @@ import { useSystemConfigStore } from '@/stores/system-config-store'
 
 import { DEFAULT_TOKEN_UNIT, FILTER_ALL } from '../constants'
 import { useBillingTime } from '../hooks/use-billing-time'
+import { getPriceDiscountInfo } from '../lib/discount'
 import {
   getDynamicDisplayGroupRatio,
   getDynamicPricingSummary,
   isUnconfiguredTaskUsageModel,
 } from '../lib/dynamic-price'
-import { isTokenBasedModel } from '../lib/model-helpers'
+import { getDisplayGroupRatio, isTokenBasedModel } from '../lib/model-helpers'
 import { withBasePricing } from '../lib/plugin-pricing'
-import { formatPrice, stripTrailingZeros } from '../lib/price'
+import {
+  formatOriginalPrice,
+  formatPrice,
+  stripTrailingZeros,
+} from '../lib/price'
 import type { PricingModel } from '../types'
 import type { ModelPriceCellOptions } from './model-price-cell'
+import { OriginalPrice } from './price-discount'
 
 export function CachedPriceCell(props: {
   model: PricingModel
@@ -99,23 +105,31 @@ export function CachedPriceCell(props: {
 
     return (
       <div className='max-w-full min-w-0'>
-        {cacheEntries.map((entry) => (
-          <div
-            key={entry.field}
-            className='flex flex-wrap items-baseline gap-x-1'
-          >
-            {(cacheEntries.length > 1 || entry.field === 'imageCachePrice') && (
-              <span className='text-muted-foreground text-xs'>
-                {entry.field === 'imageCachePrice'
-                  ? t('Image Cache')
-                  : t('Cache Read')}
-              </span>
-            )}
-            <span className='font-mono text-sm tabular-nums'>
-              {stripTrailingZeros(entry.formatted)}
-            </span>
-          </div>
-        ))}
+        {cacheEntries.map((entry) => {
+          const current = stripTrailingZeros(entry.formatted)
+          const original = entry.originalFormatted
+            ? stripTrailingZeros(entry.originalFormatted)
+            : undefined
+          return (
+            <div
+              key={entry.field}
+              className='flex flex-wrap items-baseline gap-x-1'
+            >
+              {(cacheEntries.length > 1 ||
+                entry.field === 'imageCachePrice') && (
+                <span className='text-muted-foreground text-xs'>
+                  {entry.field === 'imageCachePrice'
+                    ? t('Image Cache')
+                    : t('Cache Read')}
+                </span>
+              )}
+              <span className='font-mono text-sm tabular-nums'>{current}</span>
+              {original && original !== current && (
+                <OriginalPrice value={original} className='text-xs' />
+              )}
+            </div>
+          )
+        })}
         <div className='text-muted-foreground/50 text-[10px]'>
           / {tokenUnitLabel}
         </div>
@@ -144,10 +158,25 @@ export function CachedPriceCell(props: {
       selectedGroup
     )
   )
+  const discount = getPriceDiscountInfo({
+    groupRatio: getDisplayGroupRatio(model, selectedGroup),
+    showRechargePrice,
+    priceRate,
+    usdExchangeRate,
+  })
+  const rawOriginal = discount
+    ? formatOriginalPrice(model, 'cache', tokenUnit, true)
+    : undefined
+  const originalCached = rawOriginal
+    ? stripTrailingZeros(rawOriginal)
+    : undefined
 
   return (
     <div className='max-w-full min-w-0'>
       <span className='font-mono text-sm tabular-nums'>{cachedPrice}</span>
+      {originalCached && originalCached !== cachedPrice && (
+        <OriginalPrice value={originalCached} className='block text-xs' />
+      )}
       <div className='text-muted-foreground/50 text-[10px]'>
         / {tokenUnitLabel}
       </div>

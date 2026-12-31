@@ -274,3 +274,56 @@ export function formatRequestPrice(
     abbreviate: false,
   })
 }
+
+/**
+ * Format unadjusted base token-based price (group ratio 1, no recharge rate).
+ * Returns undefined for request models or non-positive/invalid prices.
+ */
+export function formatOriginalPrice(
+  model: PricingModel,
+  type: PriceType,
+  tokenUnit: TokenUnit,
+  showCurrencySymbol = true
+): string | undefined {
+  if (model.quota_type === QUOTA_TYPE_VALUES.REQUEST) {
+    return undefined
+  }
+
+  const priceInUSD = calculateTokenPrice(model, type, 1)
+  if (!Number.isFinite(priceInUSD) || priceInUSD <= 0) {
+    return undefined
+  }
+
+  const price = priceInUSD / TOKEN_UNIT_DIVISORS[tokenUnit]
+  return formatBillingCurrencyFromUSD(price, {
+    showSymbol: showCurrencySymbol,
+    digitsLarge: 4,
+    digitsSmall: 6,
+    abbreviate: false,
+  })
+}
+
+/**
+ * Format unadjusted base fixed price for pay-per-request models (group ratio 1, no recharge rate).
+ * Returns undefined for token models or non-positive/invalid prices.
+ */
+export function formatOriginalRequestPrice(
+  model: PricingModel,
+  showCurrencySymbol = true
+): string | undefined {
+  if (model.quota_type !== QUOTA_TYPE_VALUES.REQUEST) {
+    return undefined
+  }
+
+  const priceInUSD = model.model_price || 0
+  if (!Number.isFinite(priceInUSD) || priceInUSD <= 0) {
+    return undefined
+  }
+
+  return formatBillingCurrencyFromUSD(priceInUSD, {
+    showSymbol: showCurrencySymbol,
+    digitsLarge: 4,
+    digitsSmall: 4,
+    abbreviate: false,
+  })
+}

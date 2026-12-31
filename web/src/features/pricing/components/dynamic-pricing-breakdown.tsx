@@ -52,6 +52,7 @@ import {
   getCachePriceLabels,
   getTierCachePricingMode,
 } from '../lib/cache-pricing'
+import { getPriceDiscountInfo } from '../lib/discount'
 import {
   formatTaskUsageUnitPrice,
   type DynamicPriceLabelKind,
@@ -65,6 +66,7 @@ import {
   pricingDisplayFallbackKey,
 } from '../lib/task-price-display'
 import type { BillingUsageSchema, BillingUsageUnit } from '../types'
+import { OriginalPrice } from './price-discount'
 
 type DynamicPricingBreakdownProps = {
   modelName?: string
@@ -344,6 +346,58 @@ export function DynamicPricingBreakdown({
 
   const hasTiers = tiers.length > 0
   const hasRules = ruleGroups.length > 0
+  const taskDiscount = getPriceDiscountInfo({
+    groupRatio: 1,
+    showRechargePrice: taskPriceOptions?.showRechargePrice,
+    priceRate: taskPriceOptions?.priceRate,
+    usdExchangeRate: taskPriceOptions?.usdExchangeRate,
+  })
+  const renderPriceValue = (
+    value: number,
+    field: BreakdownPriceField
+  ): ReactNode => {
+    const canShow =
+      value > 0 ||
+      ((field.showZero || field.unit === 'request' || field.unit === 'image') &&
+        Number.isFinite(value))
+    if (!canShow) return '-'
+    const formatted = formatBreakdownPrice(
+      value,
+      field,
+      symbol,
+      rate,
+      t,
+      taskPriceOptions,
+      i18n.language
+    )
+    const usesTaskPriceOptions =
+      field.labelKind === 'schema' ||
+      field.unit === 'request' ||
+      field.unit === 'image'
+    let originalFormatted: string | undefined
+    if (taskDiscount !== null && usesTaskPriceOptions && value > 0) {
+      const original = formatBreakdownPrice(
+        value,
+        field,
+        symbol,
+        rate,
+        t,
+        { showRechargePrice: false },
+        i18n.language
+      )
+      if (original !== formatted) {
+        originalFormatted = original
+      }
+    }
+    return (
+      <>
+        <span>{formatted}</span>
+        {originalFormatted && (
+          <OriginalPrice value={originalFormatted} className='block text-xs' />
+        )}
+      </>
+    )
+  }
 
   if (!expr) return null
 
@@ -569,21 +623,7 @@ export function DynamicPricingBreakdown({
                               compact ? 'text-xs' : 'text-sm font-semibold'
                             )}
                           >
-                            {value > 0 ||
-                            ((field.showZero ||
-                              field.unit === 'request' ||
-                              field.unit === 'image') &&
-                              Number.isFinite(value))
-                              ? formatBreakdownPrice(
-                                  value,
-                                  field,
-                                  symbol,
-                                  rate,
-                                  t,
-                                  taskPriceOptions,
-                                  i18n.language
-                                )
-                              : '-'}
+                            {renderPriceValue(value, field)}
                           </div>
                         </div>
                       )
@@ -687,24 +727,12 @@ export function DynamicPricingBreakdown({
                 ),
                 cell: (tier: BreakdownTier) => {
                   const value = field.value(tier)
-                  return value > 0 ||
-                    ((field.showZero ||
-                      field.unit === 'request' ||
-                      field.unit === 'image') &&
-                      Number.isFinite(value)) ? (
+                  const content = renderPriceValue(value, field)
+                  if (content === '-') return '-'
+                  return (
                     <span className={cn(!compact && 'font-semibold')}>
-                      {formatBreakdownPrice(
-                        value,
-                        field,
-                        symbol,
-                        rate,
-                        t,
-                        taskPriceOptions,
-                        i18n.language
-                      )}
+                      {content}
                     </span>
-                  ) : (
-                    '-'
                   )
                 },
               })),

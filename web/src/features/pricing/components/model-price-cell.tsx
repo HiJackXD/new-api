@@ -24,17 +24,24 @@ import { useSystemConfigStore } from '@/stores/system-config-store'
 
 import { DEFAULT_TOKEN_UNIT, FILTER_ALL } from '../constants'
 import { useBillingTime } from '../hooks/use-billing-time'
+import { getPriceDiscountInfo, type PriceDiscountInfo } from '../lib/discount'
 import {
   getDynamicDisplayGroupRatio,
   getDynamicPriceUnitLabelKey,
   getDynamicPricingSummary,
   isUnconfiguredTaskUsageModel,
 } from '../lib/dynamic-price'
-import { isTokenBasedModel } from '../lib/model-helpers'
+import { getDisplayGroupRatio, isTokenBasedModel } from '../lib/model-helpers'
 import { withBasePricing } from '../lib/plugin-pricing'
-import { formatPrice, formatRequestPrice } from '../lib/price'
+import {
+  formatOriginalPrice,
+  formatOriginalRequestPrice,
+  formatPrice,
+  formatRequestPrice,
+} from '../lib/price'
 import { taskPriceLabel, taskUsageUnitLabel } from '../lib/task-price-display'
 import type { PricingModel, TokenUnit } from '../types'
+import { OriginalPrice, PriceDiscountBadge } from './price-discount'
 
 export type ModelPriceCellOptions = {
   tokenUnit?: TokenUnit
@@ -90,7 +97,13 @@ export function ModelPriceCell(props: {
       currency,
     ]
   )
-  let metrics: Array<{ key?: string; label: string; value: string }>
+  let metrics: Array<{
+    key?: string
+    label: string
+    value: string
+    originalValue?: string
+  }>
+  let discount: PriceDiscountInfo | null = null
   const providerCaption = dynamic?.providerCount
     ? t('{{count}} providers', { count: dynamic.providerCount })
     : ''
@@ -103,6 +116,7 @@ export function ModelPriceCell(props: {
   })
 
   if (dynamic) {
+    discount = dynamic.discount ?? null
     if (dynamic.isSpecialExpression) {
       return (
         <span className='block max-w-full min-w-0'>
@@ -146,6 +160,8 @@ export function ModelPriceCell(props: {
       if (hasRequestPrice && entry.unit === 'token') {
         suffix = `/${t('{{unit}} tokens', { unit: tokenUnitLabel })}`
       }
+      const originalValue =
+        entry.originalFormattedRange ?? entry.originalFormatted
       return {
         key: entry.key,
         label:
@@ -153,6 +169,7 @@ export function ModelPriceCell(props: {
             ? taskPriceLabel(entry.description, entry.shortLabel, i18n.language)
             : t(entry.shortLabel),
         value: `${entry.formattedRange ?? entry.formatted}${suffix}`,
+        ...(originalValue ? { originalValue } : {}),
       }
     })
     if (metrics.length === 0) {
@@ -199,52 +216,81 @@ export function ModelPriceCell(props: {
         </span>
       )
     }
+    discount = getPriceDiscountInfo({
+      groupRatio: getDisplayGroupRatio(model, options.selectedGroup),
+      showRechargePrice: options.showRechargePrice,
+      priceRate: options.priceRate,
+      usdExchangeRate: options.usdExchangeRate,
+    })
     if (tokenBased) {
+      const inputValue = formatPrice(
+        model,
+        'input',
+        tokenUnit,
+        options.showRechargePrice,
+        options.priceRate,
+        options.usdExchangeRate,
+        options.selectedGroup,
+        false
+      )
+      const outputValue = formatPrice(
+        model,
+        'output',
+        tokenUnit,
+        options.showRechargePrice,
+        options.priceRate,
+        options.usdExchangeRate,
+        options.selectedGroup,
+        false
+      )
+      const rawInputOriginal = discount
+        ? formatOriginalPrice(model, 'input', tokenUnit, false)
+        : undefined
+      const rawOutputOriginal = discount
+        ? formatOriginalPrice(model, 'output', tokenUnit, false)
+        : undefined
       metrics = [
         {
           label: t('Input'),
-          value: formatPrice(
-            model,
-            'input',
-            tokenUnit,
-            options.showRechargePrice,
-            options.priceRate,
-            options.usdExchangeRate,
-            options.selectedGroup,
-            false
-          ),
+          value: inputValue,
+          ...(rawInputOriginal && rawInputOriginal !== inputValue
+            ? { originalValue: rawInputOriginal }
+            : {}),
         },
         {
           label: t('Output'),
-          value: formatPrice(
-            model,
-            'output',
-            tokenUnit,
-            options.showRechargePrice,
-            options.priceRate,
-            options.usdExchangeRate,
-            options.selectedGroup,
-            false
-          ),
+          value: outputValue,
+          ...(rawOutputOriginal && rawOutputOriginal !== outputValue
+            ? { originalValue: rawOutputOriginal }
+            : {}),
         },
       ]
     } else {
+      const requestValue = formatRequestPrice(
+        model,
+        options.showRechargePrice,
+        options.priceRate,
+        options.usdExchangeRate,
+        options.selectedGroup,
+        false
+      )
+      const rawRequestOriginal = discount
+        ? formatOriginalRequestPrice(model, false)
+        : undefined
       metrics = [
         {
           label: t('Per-request'),
-          value: formatRequestPrice(
-            model,
-            options.showRechargePrice,
-            options.priceRate,
-            options.usdExchangeRate,
-            options.selectedGroup,
-            false
-          ),
+          value: requestValue,
+          ...(rawRequestOriginal && rawRequestOriginal !== requestValue
+            ? { originalValue: rawRequestOriginal }
+            : {}),
         },
       ]
       caption = `${currencyLabel} / ${t('request')}`
     }
   }
+  const showDiscountBadge =
+    discount !== null && metrics.some((metric) => Boolean(metric.originalValue))
   return (
     <span className='block w-full max-w-full min-w-0 space-y-1.5'>
       <span
@@ -261,20 +307,33 @@ export function ModelPriceCell(props: {
             >
               {metric.label}
             </span>
-            <span
-              className='min-w-0 font-mono text-sm break-words whitespace-normal tabular-nums'
-              title={metric.value}
-            >
-              {metric.value}
+            <span className='flex min-w-0 flex-wrap items-baseline gap-x-1.5'>
+              <span
+                className='min-w-0 font-mono text-sm break-words whitespace-normal tabular-nums'
+                title={metric.value}
+              >
+                {metric.value}
+              </span>
+              {metric.originalValue && (
+                <OriginalPrice
+                  value={metric.originalValue}
+                  className='min-w-0 text-xs break-words whitespace-normal'
+                />
+              )}
             </span>
           </span>
         ))}
       </span>
-      <span
-        className='text-muted-foreground block text-xs font-normal break-words whitespace-normal sm:truncate'
-        title={caption}
-      >
-        {caption}
+      <span className='flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-1'>
+        <span
+          className='text-muted-foreground min-w-0 text-xs font-normal break-words whitespace-normal sm:truncate'
+          title={caption}
+        >
+          {caption}
+        </span>
+        {showDiscountBadge && discount && (
+          <PriceDiscountBadge discount={discount} compact />
+        )}
       </span>
     </span>
   )

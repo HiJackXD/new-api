@@ -41,6 +41,12 @@ import {
   getTierCachePricingMode,
   type CachePricingMode,
 } from './cache-pricing'
+import {
+  DISCOUNT_EPSILON,
+  getPriceDiscountInfo,
+  getRechargeMultiplier,
+  type PriceDiscountInfo,
+} from './discount'
 import { getDisplayGroupRatio } from './model-helpers'
 import { withPluginPricing } from './plugin-pricing'
 import {
@@ -78,6 +84,8 @@ export type DynamicPriceEntry = {
   value: number
   formatted: string
   formattedRange?: string
+  originalFormatted?: string
+  originalFormattedRange?: string
   minValue?: number
   maxValue?: number
   unit: 'token' | BillingUsageUnit | 'request' | 'image'
@@ -90,6 +98,7 @@ export type CardExamplePrice = {
   label: string
   total: number
   formatted: string
+  originalFormatted?: string
 }
 
 export type DynamicPricingTier = ParsedTier | ParsedTaskTier
@@ -109,6 +118,7 @@ export type DynamicPricingSummary = {
   isMixedBilling?: boolean
   providerCount?: number
   hasUnconfiguredProviders?: boolean
+  discount?: PriceDiscountInfo
 }
 
 export function getTaskUsageQuantityUnitLabelKey(
@@ -295,11 +305,33 @@ export function getDynamicPriceEntries(
   options: DynamicPriceOptions
 ): DynamicPriceEntry[] {
   if (!tier) return []
+  const discount = getPriceDiscountInfo({
+    groupRatio: options.groupRatioMultiplier ?? 1,
+    showRechargePrice: options.showRechargePrice,
+    priceRate: options.priceRate,
+    usdExchangeRate: options.usdExchangeRate,
+  })
+  const originalOptions: DynamicPriceOptions = {
+    ...options,
+    groupRatioMultiplier: 1,
+    showRechargePrice: false,
+  }
+  const getOriginalTaskPrice = (
+    value: number,
+    formatted: string
+  ): string | undefined => {
+    if (!discount || value <= 0) return undefined
+    const original = formatTaskUsageUnitPrice(value, originalOptions)
+    return original !== formatted ? original : undefined
+  }
+
   if (
     !isTaskPricingTier(tier) &&
     tier.billingUnit === 'request' &&
     typeof tier.fixedPrice === 'number'
   ) {
+    const formatted = formatTaskUsageUnitPrice(tier.fixedPrice, options)
+    const originalFormatted = getOriginalTaskPrice(tier.fixedPrice, formatted)
     return [
       {
         key: 'fixed',
@@ -308,7 +340,8 @@ export function getDynamicPriceEntries(
         shortLabel: tier.imageCount ? 'Per image' : 'Per-call',
         labelKind: 'i18n',
         value: tier.fixedPrice,
-        formatted: formatTaskUsageUnitPrice(tier.fixedPrice, options),
+        formatted,
+        ...(originalFormatted ? { originalFormatted } : {}),
         unit: tier.imageCount ? 'image' : 'request',
       },
     ]
@@ -320,6 +353,8 @@ export function getDynamicPriceEntries(
     ).flatMap(([field, definition]) => {
       const value = Number(tier.unitPrices[field])
       if (!Number.isFinite(value) || value < 0 || !definition.unit) return []
+      const formatted = formatTaskUsageUnitPrice(value, options)
+      const originalFormatted = getOriginalTaskPrice(value, formatted)
       return [
         {
           key: `usage:${field}`,
@@ -328,7 +363,8 @@ export function getDynamicPriceEntries(
           shortLabel: field,
           labelKind: 'schema',
           value,
-          formatted: formatTaskUsageUnitPrice(value, options),
+          formatted,
+          ...(originalFormatted ? { originalFormatted } : {}),
           unit: definition.unit,
           unitLabel: definition.unitLabel,
           description: definition.description,
@@ -336,6 +372,8 @@ export function getDynamicPriceEntries(
       ]
     })
     if (tier.constant > 0) {
+      const formatted = formatTaskUsageUnitPrice(tier.constant, options)
+      const originalFormatted = getOriginalTaskPrice(tier.constant, formatted)
       usageEntries.push({
         key: 'constant',
         field: 'constant',
@@ -343,7 +381,8 @@ export function getDynamicPriceEntries(
         shortLabel: 'Additional charge',
         labelKind: 'i18n',
         value: tier.constant,
-        formatted: formatTaskUsageUnitPrice(tier.constant, options),
+        formatted,
+        ...(originalFormatted ? { originalFormatted } : {}),
         unit: 'request',
       })
     }
@@ -369,6 +408,14 @@ export function getDynamicPriceEntries(
     }
 
     const { label, shortLabel } = getCachePriceLabels(variable, cacheMode)
+    const formatted = formatDynamicUnitPrice(value, options)
+    let originalFormatted: string | undefined
+    if (discount && value > 0) {
+      const original = formatDynamicUnitPrice(value, originalOptions)
+      if (original !== formatted) {
+        originalFormatted = original
+      }
+    }
     return [
       {
         key: variable.key,
@@ -377,7 +424,8 @@ export function getDynamicPriceEntries(
         shortLabel,
         labelKind: 'i18n' as const,
         value,
-        formatted: formatDynamicUnitPrice(value, options),
+        formatted,
+        ...(originalFormatted ? { originalFormatted } : {}),
         unit: 'token' as const,
         variable,
       },
@@ -406,13 +454,51 @@ export function getDynamicPricingSummary(
     // For the all-groups view, apply the cheapest eligible group to each
     // provider before merging ranges. Other callers expect raw unit prices.
     const display = byGroup ? { ...options, groupRatioMultiplier: 1 } : options
+    const originalDisplay: DynamicPriceOptions = {
+      ...display,
+      groupRatioMultiplier: 1,
+      showRechargePrice: false,
+    }
     const summaries: DynamicPricingSummary[] = []
     const perCallEntries: DynamicPriceEntry[] = []
+    const variantEntries: Array<{
+      entry: DynamicPriceEntry
+      scaledMin: number
+      scaledMax: number
+      origMin: number
+      origMax: number
+    }> = []
+    let hasPricedVariant = false
+    let minVariantGroupRatio = Number.POSITIVE_INFINITY
+    let maxVariantGroupRatio = Number.NEGATIVE_INFINITY
+    const recordVariantRatio = (variantRatio: number) => {
+      hasPricedVariant = true
+      minVariantGroupRatio = Math.min(minVariantGroupRatio, variantRatio)
+      maxVariantGroupRatio = Math.max(maxVariantGroupRatio, variantRatio)
+    }
+
     for (const variant of variants) {
       const provider = withPluginPricing(model, variant)
       const ratio = byGroup ? getDisplayGroupRatio(provider) : 1
+      const variantGroupRatio = byGroup
+        ? ratio
+        : (options.groupRatioMultiplier ?? 1)
       const summary = getDynamicPricingSummary(provider, display)
       if (summary) {
+        if (summary.entries.length > 0) {
+          recordVariantRatio(variantGroupRatio)
+        }
+        for (const entry of summary.entries) {
+          const origMin = entry.minValue ?? entry.value
+          const origMax = entry.maxValue ?? entry.value
+          variantEntries.push({
+            entry,
+            scaledMin: origMin * ratio,
+            scaledMax: origMax * ratio,
+            origMin,
+            origMax,
+          })
+        }
         if (ratio !== 1) {
           summary.entries = summary.entries.map((entry) => ({
             ...entry,
@@ -427,8 +513,9 @@ export function getDynamicPricingSummary(
         model.quota_type === 1 &&
         typeof model.model_price === 'number'
       ) {
+        recordVariantRatio(variantGroupRatio)
         const value = model.model_price * ratio
-        perCallEntries.push({
+        const entry: DynamicPriceEntry = {
           key: 'modelPrice',
           field: 'modelPrice',
           label: 'Price per request',
@@ -437,35 +524,47 @@ export function getDynamicPricingSummary(
           value,
           formatted: formatTaskUsageUnitPrice(value, display),
           unit: 'request',
+        }
+        perCallEntries.push(entry)
+        variantEntries.push({
+          entry,
+          scaledMin: value,
+          scaledMax: value,
+          origMin: model.model_price,
+          origMax: model.model_price,
         })
       }
     }
     const ranges = new Map<
       string,
-      { entry: DynamicPriceEntry; min: number; max: number }
-    >()
-    for (const providerEntries of [
-      ...summaries.map((summary) => summary.entries),
-      perCallEntries,
-    ]) {
-      for (const entry of providerEntries) {
-        // Identical field names with different units describe different prices.
-        const key = `${entry.field}:${entry.unit}`
-        const range = ranges.get(key)
-        const merged = range?.entry ?? { ...entry, key }
-        if (
-          !merged.unitLabel ||
-          (typeof merged.unitLabel === 'object' &&
-            Object.keys(merged.unitLabel).length === 0)
-        ) {
-          merged.unitLabel = entry.unitLabel
-        }
-        ranges.set(key, {
-          entry: merged,
-          min: Math.min(range?.min ?? Infinity, entry.minValue ?? entry.value),
-          max: Math.max(range?.max ?? -Infinity, entry.maxValue ?? entry.value),
-        })
+      {
+        entry: DynamicPriceEntry
+        min: number
+        max: number
+        origMin: number
+        origMax: number
       }
+    >()
+    for (const item of variantEntries) {
+      const entry = item.entry
+      // Identical field names with different units describe different prices.
+      const key = `${entry.field}:${entry.unit}`
+      const range = ranges.get(key)
+      const merged = range?.entry ?? { ...entry, key }
+      if (
+        !merged.unitLabel ||
+        (typeof merged.unitLabel === 'object' &&
+          Object.keys(merged.unitLabel).length === 0)
+      ) {
+        merged.unitLabel = entry.unitLabel
+      }
+      ranges.set(key, {
+        entry: merged,
+        min: Math.min(range?.min ?? Infinity, item.scaledMin),
+        max: Math.max(range?.max ?? -Infinity, item.scaledMax),
+        origMin: Math.min(range?.origMin ?? Infinity, item.origMin),
+        origMax: Math.max(range?.origMax ?? -Infinity, item.origMax),
+      })
     }
     // Zero charges have no display entry. Include those providers in an
     // existing range, but do not turn an unpriced provider into a free one.
@@ -480,18 +579,66 @@ export function getDynamicPricingSummary(
         ))
     ) {
       surcharge.min = 0
+      surcharge.origMin = 0
     }
-    const entries = [...ranges.values()].map(({ entry, min, max }) => ({
-      ...entry,
-      value: min,
-      minValue: min,
-      maxValue: max,
-      formatted: formatTaskUsageUnitPrice(min, display),
-      formattedRange:
-        min === max
-          ? undefined
-          : `${formatTaskUsageUnitPrice(min, display)} – ${formatTaskUsageUnitPrice(max, display)}`,
-    }))
+    const discount = hasPricedVariant
+      ? getPriceDiscountInfo({
+          groupRatio: minVariantGroupRatio,
+          maxGroupRatio: maxVariantGroupRatio,
+          showRechargePrice: options.showRechargePrice,
+          priceRate: options.priceRate,
+          usdExchangeRate: options.usdExchangeRate,
+        })
+      : null
+    const rechargeFactor = getRechargeMultiplier(
+      options.showRechargePrice,
+      options.priceRate,
+      options.usdExchangeRate
+    )
+    const nonByGroupRatio = byGroup ? 1 : (options.groupRatioMultiplier ?? 1)
+    const entries = [...ranges.values()].map(
+      ({ entry, min, max, origMin, origMax }) => {
+        const formatted = formatTaskUsageUnitPrice(min, display)
+        const formattedRange =
+          min === max
+            ? undefined
+            : `${formatTaskUsageUnitPrice(min, display)} – ${formatTaskUsageUnitPrice(max, display)}`
+        const displayedText = formattedRange ?? formatted
+        const discountedMinUSD = min * nonByGroupRatio * rechargeFactor
+        const discountedMaxUSD = max * nonByGroupRatio * rechargeFactor
+        let originalFormatted: string | undefined
+        let originalFormattedRange: string | undefined
+        if (
+          discount !== null &&
+          origMin >= discountedMinUSD - DISCOUNT_EPSILON &&
+          origMax >= discountedMaxUSD - DISCOUNT_EPSILON &&
+          (origMin > discountedMinUSD + DISCOUNT_EPSILON ||
+            origMax > discountedMaxUSD + DISCOUNT_EPSILON)
+        ) {
+          if (origMin === origMax) {
+            const original = formatTaskUsageUnitPrice(origMin, originalDisplay)
+            if (original !== displayedText) {
+              originalFormatted = original
+            }
+          } else {
+            const originalRange = `${formatTaskUsageUnitPrice(origMin, originalDisplay)} – ${formatTaskUsageUnitPrice(origMax, originalDisplay)}`
+            if (originalRange !== displayedText) {
+              originalFormattedRange = originalRange
+            }
+          }
+        }
+        return {
+          ...entry,
+          value: min,
+          minValue: min,
+          maxValue: max,
+          formatted,
+          formattedRange,
+          originalFormatted,
+          originalFormattedRange,
+        }
+      }
+    )
     const primaryKeys = new Set(
       summaries.flatMap((summary) =>
         summary.primaryEntries
@@ -532,10 +679,22 @@ export function getDynamicPricingSummary(
           ? isUnconfiguredTaskUsageModel(withPluginPricing(model, variant))
           : !variant.billing_expr
       ),
+      discount: discount ?? undefined,
     }
   }
   if (!isDynamicPricingModel(model)) return null
 
+  const discount = getPriceDiscountInfo({
+    groupRatio: options.groupRatioMultiplier ?? 1,
+    showRechargePrice: options.showRechargePrice,
+    priceRate: options.priceRate,
+    usdExchangeRate: options.usdExchangeRate,
+  })
+  const originalOptions: DynamicPriceOptions = {
+    ...options,
+    groupRatioMultiplier: 1,
+    showRechargePrice: false,
+  }
   const tiers = getDynamicPricingTiers(model)
   const isTaskUsage = isTaskUsagePricingModel(model)
   const baseExpression = splitBillingExprAndRequestRules(
@@ -617,14 +776,28 @@ export function getDynamicPricingSummary(
           ? { min: minCharge, max: maxCharge }
           : priceRanges.get(entry.field)
       if (!range) return entry
+      const formattedRange =
+        range.min === range.max
+          ? undefined
+          : `${formatTaskUsageUnitPrice(range.min, options)} – ${formatTaskUsageUnitPrice(range.max, options)}`
+      let originalFormattedRange: string | undefined
+      if (
+        discount !== null &&
+        range.max > 0 &&
+        range.min !== range.max &&
+        formattedRange !== undefined
+      ) {
+        const originalRange = `${formatTaskUsageUnitPrice(range.min, originalOptions)} – ${formatTaskUsageUnitPrice(range.max, originalOptions)}`
+        if (originalRange !== formattedRange) {
+          originalFormattedRange = originalRange
+        }
+      }
       return {
         ...entry,
         minValue: range.min,
         maxValue: range.max,
-        formattedRange:
-          range.min === range.max
-            ? undefined
-            : `${formatTaskUsageUnitPrice(range.min, options)} – ${formatTaskUsageUnitPrice(range.max, options)}`,
+        formattedRange,
+        ...(originalFormattedRange ? { originalFormattedRange } : {}),
       }
     })
   }
@@ -661,6 +834,7 @@ export function getDynamicPricingSummary(
     isTaskUsage,
     isTimePricing: timeTiers !== null,
     ...(isMixedBilling ? { isMixedBilling } : {}),
+    discount: discount ?? undefined,
   }
 }
 
@@ -699,9 +873,29 @@ export function getCardExamplePrice(
   const result = evaluateTaskVisualConfig(config, firstExample.facts, schema)
   if (!result) return null
 
+  const formatted = formatTaskUsageUnitPrice(result.total, options)
+  const discount = getPriceDiscountInfo({
+    groupRatio: options.groupRatioMultiplier ?? 1,
+    showRechargePrice: options.showRechargePrice,
+    priceRate: options.priceRate,
+    usdExchangeRate: options.usdExchangeRate,
+  })
+  let originalFormatted: string | undefined
+  if (discount !== null && result.total > 0) {
+    const original = formatTaskUsageUnitPrice(result.total, {
+      ...options,
+      groupRatioMultiplier: 1,
+      showRechargePrice: false,
+    })
+    if (original !== formatted) {
+      originalFormatted = original
+    }
+  }
+
   return {
     label: firstExample.label,
     total: result.total,
-    formatted: formatTaskUsageUnitPrice(result.total, options),
+    formatted,
+    ...(originalFormatted ? { originalFormatted } : {}),
   }
 }

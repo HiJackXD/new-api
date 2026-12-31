@@ -95,7 +95,7 @@ export function usePricingColumns(
       cell: ({ row }) => (
         <ModelPriceCell model={row.original} options={options} />
       ),
-      size: 180,
+      size: 230,
       enableSorting: false,
     },
 
@@ -106,7 +106,7 @@ export function usePricingColumns(
       cell: ({ row }) => (
         <CachedPriceCell model={row.original} options={options} />
       ),
-      size: 110,
+      size: 120,
       enableSorting: false,
     },
 
