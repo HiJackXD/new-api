@@ -1,0 +1,243 @@
+name: Deploy to Server
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_smoke_test:
+        description: "Run isolated SQLite migration and API smoke test before cutover"
+        type: boolean
+        default: true
+      keep_backups:
+        description: "Number of backup-before-deploy-*.tar.gz archives to keep (0 keeps all)"
+        type: string
+        default: "5"
+      container_name:
+        description: "Target Docker container name"
+        type: string
+        default: "new-api"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-production
+  cancel-in-progress: false
+
+jobs:
+  build-and-deploy:
+    name: Build and deploy
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Validate inputs and secrets
+        env:
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
+          DEPLOY_PORT: ${{ secrets.DEPLOY_PORT }}
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          DEPLOY_PASSWORD: ${{ secrets.DEPLOY_PASSWORD }}
+          CONTAINER_NAME: ${{ inputs.container_name }}
+          KEEP_BACKUPS: ${{ inputs.keep_backups }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${DEPLOY_HOST}" ]]; then
+            echo "::error::Missing required secret: DEPLOY_HOST"
+            exit 1
+          fi
+          if [[ -z "${DEPLOY_USER}" ]]; then
+            echo "::error::Missing required secret: DEPLOY_USER"
+            exit 1
+          fi
+          if [[ -z "${DEPLOY_SSH_KEY}" && -z "${DEPLOY_PASSWORD}" ]]; then
+            echo "::error::Configure either DEPLOY_SSH_KEY or DEPLOY_PASSWORD secret"
+            exit 1
+          fi
+          PORT="${DEPLOY_PORT:-22}"
+          if [[ ! "${PORT}" =~ ^[0-9]+$ ]] || (( PORT < 1 || PORT > 65535 )); then
+            echo "::error::Invalid DEPLOY_PORT value"
+            exit 1
+          fi
+          if [[ ! "${CONTAINER_NAME}" =~ ^[a-zA-Z0-9][a-zA-Z0-9_.-]*$ ]]; then
+            echo "::error::Invalid container_name input"
+            exit 1
+          fi
+          if [[ ! "${KEEP_BACKUPS}" =~ ^[0-9]+$ ]]; then
+            echo "::error::Invalid keep_backups input (must be a non-negative integer)"
+            exit 1
+          fi
+
+      - name: Checkout
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+
+      - name: Resolve build metadata
+        id: meta
+        run: |
+          set -euo pipefail
+          BRANCH_SLUG="$(printf '%s' "${GITHUB_REF_NAME}" | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9_.-]+/-/g; s/^[.-]+//; s/[.-]+$//')"
+          BRANCH_SLUG="${BRANCH_SLUG:0:64}"
+          BRANCH_SLUG="$(printf '%s' "${BRANCH_SLUG}" | sed -E 's/[.-]+$//')"
+          if [[ -z "${BRANCH_SLUG}" ]]; then
+            BRANCH_SLUG="ref"
+          fi
+          SHORT_SHA="$(git rev-parse --short=7 HEAD)"
+          APP_VERSION="${BRANCH_SLUG}-$(date -u +'%Y%m%d')-${SHORT_SHA}"
+          IMAGE_REPO="$(printf '%s' "${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')"
+          echo "branch_slug=${BRANCH_SLUG}" >> "$GITHUB_OUTPUT"
+          echo "short_sha=${SHORT_SHA}" >> "$GITHUB_OUTPUT"
+          echo "app_version=${APP_VERSION}" >> "$GITHUB_OUTPUT"
+          echo "image_repo=${IMAGE_REPO}" >> "$GITHUB_OUTPUT"
+          echo "Prepared version: ${APP_VERSION}"
+
+      - name: Set up Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: "1.4.4"
+
+      - name: Build frontend
+        working-directory: web
+        env:
+          DISABLE_ESLINT_PLUGIN: "true"
+          VITE_REACT_APP_VERSION: ${{ steps.meta.outputs.app_version }}
+        run: |
+          set -euo pipefail
+          bun install --frozen-lockfile
+          bun run build
+          test -f dist/index.html
+
+      - name: Set up Go
+        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: |
+            go.sum
+            relaykit/go.sum
+            tokenkit/go.sum
+            pluginkit/go.sum
+
+      - name: Build static Linux amd64 binary
+        id: build
+        env:
+          APP_VERSION: ${{ steps.meta.outputs.app_version }}
+          GOWORK: "off"
+          CGO_ENABLED: "0"
+          GOOS: "linux"
+          GOARCH: "amd64"
+          GOEXPERIMENT: "greenteagc"
+        run: |
+          set -euo pipefail
+          go mod download
+          MOEJS_DIR="$(go list -m -f '{{.Dir}}' github.com/MoeForge/moejs)"
+          test -f "${MOEJS_DIR}/default.pgo"
+          go build \
+            -pgo="${MOEJS_DIR}/default.pgo" \
+            -ldflags "-s -w -X 'github.com/QuantumNous/new-api/common.Version=${APP_VERSION}'" \
+            -o "${RUNNER_TEMP}/new-api" \
+            .
+          EXPECTED_SHA="$(sha256sum "${RUNNER_TEMP}/new-api" | awk '{print $1}')"
+          gzip -c "${RUNNER_TEMP}/new-api" > "${RUNNER_TEMP}/new-api.gz"
+          echo "expected_sha=${EXPECTED_SHA}" >> "$GITHUB_OUTPUT"
+          echo "Built binary SHA-256: ${EXPECTED_SHA}"
+
+      - name: Upload and deploy via SSH
+        env:
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
+          DEPLOY_PORT: ${{ secrets.DEPLOY_PORT }}
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          DEPLOY_PASSWORD: ${{ secrets.DEPLOY_PASSWORD }}
+          DEPLOY_SUDO_PASSWORD: ${{ secrets.DEPLOY_SUDO_PASSWORD }}
+          APP_VERSION: ${{ steps.meta.outputs.app_version }}
+          SHORT_SHA: ${{ steps.meta.outputs.short_sha }}
+          IMAGE_REPO: ${{ steps.meta.outputs.image_repo }}
+          EXPECTED_SHA: ${{ steps.build.outputs.expected_sha }}
+          CONTAINER_NAME: ${{ inputs.container_name }}
+          RUN_SMOKE_TEST: ${{ inputs.run_smoke_test }}
+          KEEP_BACKUPS: ${{ inputs.keep_backups }}
+          REPO_URL: ${{ github.server_url }}/${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}-${{ github.run_attempt }}
+        run: |
+          set -euo pipefail
+          PORT="${DEPLOY_PORT:-22}"
+          DEPLOY_DIR="/tmp/new-api-deploy-${RUN_ID}"
+          TARGET="${DEPLOY_USER}@${DEPLOY_HOST}"
+
+          COMMON_OPTS=(
+            -o StrictHostKeyChecking=no
+            -o UserKnownHostsFile=/dev/null
+            -o LogLevel=ERROR
+            -o ConnectTimeout=15
+          )
+          SSH_OPTS=("${COMMON_OPTS[@]}" -p "${PORT}")
+          SCP_OPTS=("${COMMON_OPTS[@]}" -P "${PORT}")
+
+          KEY_FILE=""
+          ASKPASS=""
+          cleanup_auth() {
+            rm -f "${KEY_FILE}" "${ASKPASS}"
+          }
+          trap cleanup_auth EXIT
+
+          if [[ -n "${DEPLOY_SSH_KEY}" ]]; then
+            KEY_FILE="$(mktemp)"
+            chmod 600 "${KEY_FILE}"
+            printf '%s\n' "${DEPLOY_SSH_KEY}" > "${KEY_FILE}"
+            SSH_OPTS+=(-i "${KEY_FILE}" -o BatchMode=yes -o IdentitiesOnly=yes)
+            SCP_OPTS+=(-i "${KEY_FILE}" -o BatchMode=yes -o IdentitiesOnly=yes)
+          else
+            ASKPASS="$(mktemp)"
+            chmod 700 "${ASKPASS}"
+            cat > "${ASKPASS}" <<'EOF'
+          #!/bin/sh
+          printf '%s\n' "${DEPLOY_PASSWORD}"
+          EOF
+            export SSH_ASKPASS="${ASKPASS}"
+            export SSH_ASKPASS_REQUIRE=force
+            export DISPLAY=none
+            SSH_OPTS+=(-o PreferredAuthentications=password -o PubkeyAuthentication=no)
+            SCP_OPTS+=(-o PreferredAuthentications=password -o PubkeyAuthentication=no)
+          fi
+
+          ssh "${SSH_OPTS[@]}" "${TARGET}" "rm -rf '${DEPLOY_DIR}' && mkdir -p '${DEPLOY_DIR}'"
+          scp "${SCP_OPTS[@]}" \
+            "${RUNNER_TEMP}/new-api.gz" \
+            LICENSE NOTICE THIRD-PARTY-LICENSES.md \
+            .github/scripts/deploy-remote.sh \
+            "${TARGET}:${DEPLOY_DIR}/"
+
+          REMOTE_ENV="DEPLOY_DIR='${DEPLOY_DIR}' APP_VERSION='${APP_VERSION}' SHORT_SHA='${SHORT_SHA}' REPO_URL='${REPO_URL}' IMAGE_REPO='${IMAGE_REPO}' EXPECTED_SHA='${EXPECTED_SHA}' CONTAINER_NAME='${CONTAINER_NAME}' RUN_SMOKE_TEST='${RUN_SMOKE_TEST}' KEEP_BACKUPS='${KEEP_BACKUPS}' RUN_ID='${RUN_ID}'"
+
+          if ssh "${SSH_OPTS[@]}" "${TARGET}" "docker info >/dev/null 2>&1"; then
+            ssh "${SSH_OPTS[@]}" "${TARGET}" "env ${REMOTE_ENV} bash '${DEPLOY_DIR}/deploy-remote.sh'"
+          else
+            SUDO_PW="${DEPLOY_SUDO_PASSWORD:-${DEPLOY_PASSWORD:-}}"
+            if [[ -n "${SUDO_PW}" ]]; then
+              printf '%s\n' "${SUDO_PW}" | ssh "${SSH_OPTS[@]}" "${TARGET}" "sudo -S -p '' env ${REMOTE_ENV} bash '${DEPLOY_DIR}/deploy-remote.sh'"
+            else
+              ssh "${SSH_OPTS[@]}" "${TARGET}" "sudo -n env ${REMOTE_ENV} bash '${DEPLOY_DIR}/deploy-remote.sh'"
+            fi
+          fi
+
+      - name: Write deployment summary
+        if: always()
+        env:
+          APP_VERSION: ${{ steps.meta.outputs.app_version }}
+          SHORT_SHA: ${{ steps.meta.outputs.short_sha }}
+          CONTAINER_NAME: ${{ inputs.container_name }}
+          RUN_SMOKE_TEST: ${{ inputs.run_smoke_test }}
+          KEEP_BACKUPS: ${{ inputs.keep_backups }}
+          JOB_STATUS: ${{ job.status }}
+        run: |
+          {
+            echo "### Deployment Summary"
+            echo ""
+            echo "| Field | Value |"
+            echo "| --- | --- |"
+            echo "| Status | \`${JOB_STATUS}\` |"
+            echo "| Branch / Ref | \`${GITHUB_REF_NAME}\` |"
+            echo "| Commit | \`${SHORT_SHA}\` |"
+            echo "| Version | \`${APP_VERSION}\` |"
+            echo "| Container | \`${CONTAINER_NAME}\` |"
+            echo "| Smoke Test | \`${RUN_SMOKE_TEST}\` |"
+            echo "| Keep Backups | \`${KEEP_BACKUPS}\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
